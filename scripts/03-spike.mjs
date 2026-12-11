@@ -50,9 +50,14 @@ const PROBE_SQL = `SELECT num_cpus() AS cpus,
 // The cache limit at 0.25 CU. Each further 0.25 CU adds 768 MB (see README).
 const MIN_LFC_MB = 607;
 
+// Settings that Neon derives from the compute's configuration, recorded with the run.
+const { rows: [settings] } = await probe.query(
+  "SELECT current_setting('shared_buffers') AS shared_buffers, current_setting('max_connections') AS max_connections",
+);
+
 // An autoscaling compute must start at its minimum, or the ramp is already done.
 // Wait (up to 15 min) for 30 s in a row at 0.25 CU (num_cpus 1, smallest cache limit).
-if (target.cu == null) {
+if (target.cu == null && arg("wait-min", "1") !== "0") {
   const w0 = now();
   let atMin = 0;
   while (atMin < 30) {
@@ -171,6 +176,8 @@ out.write({
   compute: COMPUTE,
   cu: target.cu ?? "0.25-4",
   workload: WORKLOAD,
+  label: LABEL,
+  settings,
   config: { BASELINE_S, SPIKE_S, TAIL_S, BASE_CLIENTS, BASE_THINK_MS, SPIKE_CLIENTS, ROWS_PER_QUERY, SPAN },
   spikeAt: +spikeAt.toFixed(2),
   stopAt: +stopAt.toFixed(2),

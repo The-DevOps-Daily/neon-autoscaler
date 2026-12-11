@@ -1,0 +1,88 @@
+# neon-autoscaler
+
+The Neon autoscaler under a sudden load spike, measured: seconds from the spike
+to more CU, query latency during the ramp against fixed-size computes, how long
+the compute stays big after the load stops, the Local File Cache warm-up after a
+scale-up, and what the spike costs in CU-hours. Companion repo for the DevOps
+Daily post
+[The Neon Autoscaler, Measured](https://devops-daily.com/posts/neon-autoscaler-measured).
+
+One project, three computes on the same data:
+
+| Compute     | Branch                     | Size                    |
+| ----------- | -------------------------- | ----------------------- |
+| `auto`      | main                       | autoscaling 0.25 to 4 CU |
+| `fixed-025` | `fixed-025`, child of main | fixed 0.25 CU           |
+| `fixed-4`   | `fixed-4`, child of main   | fixed 4 CU              |
+
+Scale to zero is off on all three (`suspend_timeout_seconds: -1`), so the cache
+survives between runs unless a script restarts the compute. The data is a
+pgbench-style `accounts` table (`sql/schema.sql`): 16 million rows, 2,050 MB of
+heap and a 343 MB primary key index.
+
+| Script | What it does |
+| --- | --- |
+| `01-create.mjs` | Creates the project (`aws-eu-central-1`, Postgres 17) with the autoscaling compute |
+| `02-load-data.mjs` | Generates the 16M rows server side, then creates the two fixed-size branches |
+| `03-spike.mjs` | One run: 30 s baseline (1 client, a query every 250 ms), 240 s spike (32 clients, back to back), then a tail with no load until the compute is back at 0.25 CU for 30 s |
+| `04-ctl.mjs` | Suspend or restart a compute, or change its autoscaling range |
+| `05-report.mjs` | Medians and ranges across runs, written to `results/summary.json` |
+| `run-all.sh` | The main measurement, in the order we ran it |
+| `run-extra.sh` | Follow-up runs (see below) |
+| `watch.mjs` | Prints a compute's size every 5 s |
+| `99-cleanup.mjs` | Deletes the project |
+
+## Workloads
+
+Every query is
+`SELECT count(*), sum(abalance) FROM accounts WHERE aid BETWEEN $1 AND $1 + 49999`.
+
+- `hot`: ranges inside the first 400,000 rows (about 50 MB). Always cached, so
+  the spike is CPU-bound.
+- `wide`: ranges anywhere in the table. Each run restarts the compute first, so
+  it starts with a cold Local File Cache.
+
+## Reading the compute size
+
+`num_cpus()` from `neon_utils` rounds up to whole CPUs, so it cannot tell 0.25
+from 1 CU. The probe also reads `neon.file_cache_size_limit`, which the
+vm-monitor resizes with every scaling step. The values we saw:
+
+| CU | `num_cpus()` | `neon.file_cache_size_limit` |
+| --- | --- | --- |
+| 0.25 | 1 | 607MB |
+| 0.5 | 1 | 1461MB |
+| each further 0.25 | | +768MB |
+| 4 | 4 | 12213MB |
+
+`05-report.mjs` converts the limit to CU with that table. A fixed 0.25 CU
+compute showed 819MB for about 10 seconds right after it resumed; the report
+reads that as 0.25 CU.
+
+RESULTS
+
+## Run it
+
+```bash
+npm ci
+cp .env.example .secrets.env       # NEON_API_KEY and NEON_ORG_ID
+node scripts/01-create.mjs
+node scripts/02-load-data.mjs
+scripts/run-all.sh                 # about 2.5 hours
+scripts/run-extra.sh               # about 40 minutes
+node scripts/05-report.mjs
+node scripts/99-cleanup.mjs
+```
+
+Node.js 20.19 or newer and a Neon organization on a paid plan (a 4 CU maximum
+and scale to zero turned off need one). Keys are read from `.secrets.env`, never
+from the command line. Connection strings stay in `.state/` (gitignored) and are
+never written to `results/`. Each result line carries a hash of the code that
+produced it (`stamp`) and the commit.
+
+Latency includes the client's round trip to the region (about 38 ms for our
+client). Run the client in the same region to see the database's share alone.
+
+## License
+
+MIT

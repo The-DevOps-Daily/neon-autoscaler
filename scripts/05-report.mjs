@@ -9,10 +9,10 @@ import { pct, round } from "./lib/stats.mjs";
 const cuFromLfc = (mb) => (mb <= 607 ? 0.25 : round(0.5 + Math.round((mb - 1461) / 768) * 0.25, 2));
 const PRICE = { launch: 0.106, scale: 0.222 }; // USD per CU-hour, neon.com/pricing, read 2026-12-11
 
-const med = (xs) => round(pct(xs.filter((x) => x != null), 50));
-const range = (xs) => {
+const med = (xs, d = 1) => round(pct(xs.filter((x) => x != null), 50), d);
+const range = (xs, d = 1) => {
   const v = xs.filter((x) => x != null);
-  return v.length ? { median: med(v), min: round(Math.min(...v)), max: round(Math.max(...v)), n: v.length } : null;
+  return v.length ? { median: med(v, d), min: round(Math.min(...v), d), max: round(Math.max(...v), d), n: v.length } : null;
 };
 
 const runs = [];
@@ -23,7 +23,24 @@ for (const f of readdirSync("results").filter((f) => /^spike-.*\.jsonl$/.test(f)
   const probes = lines.filter((l) => l.type === "probe" && l.lfcLimitMb != null).map((p) => ({ ...p, cu: cuFromLfc(p.lfcLimitMb) }));
   const latency = lines.filter((l) => l.type === "latency");
   const spikeS = run.config.SPIKE_S;
-  const r = { file: f, compute: run.compute, workload: run.workload, spike: run.spike, baseline: run.baseline, windows: run.windows, split: run.split, latency };
+  // Labels that change the setup get their own group (see scripts/run-extra.sh).
+  // A restart does not empty the cache: Neon restores what the compute had cached, up to
+  // its cache size. A fixed 4 CU compute that had already read the whole table starts the
+  // wide run warm, so those runs are grouped apart from the one that started cold.
+  const firstProbe = lines.find((l) => l.type === "probe" && l.usedChunks != null);
+  const startedWarm = run.workload === "wide" && run.compute !== "auto" && firstProbe.usedChunks * 128 > 2000 * 1024; // > 2 GB cached
+  const variant = /range05/.test(f)
+    ? "auto-0.5-to-4"
+    : /as-fixed4-warmup/.test(f)
+    ? "auto-set-to-fixed-4-first-pass"
+    : /as-fixed4/.test(f)
+    ? "auto-set-to-fixed-4"
+    : /restarted/.test(f)
+      ? `${run.compute}-restarted`
+      : run.workload === "wide" && run.compute !== "auto"
+        ? `${run.compute.replace(/-fresh\d+$/, "")}-${startedWarm ? "warm" : "cold"}-cache`
+        : run.compute.replace(/-fresh\d+$/, "-new-compute");
+  const r = { file: f, compute: variant, workload: run.workload, startCachedMb: Math.round(firstProbe.usedChunks / 8), spike: run.spike, baseline: run.baseline, windows: run.windows, split: run.split, latency };
 
   // Size over time, and per-second cache hit ratio.
   r.series = probes.map((p) => ({ t: Math.round(p.t), cu: p.cu, cpus: p.cpus, hit: p.dh + p.dm > 0 ? round((100 * p.dh) / (p.dh + p.dm)) : null, usedMb: p.usedChunks / 8 }));
@@ -41,12 +58,14 @@ for (const f of readdirSync("results").filter((f) => /^spike-.*\.jsonl$/.test(f)
     // CU-seconds from the spike start until the compute is back at its minimum.
     let cuSec = 0;
     let extraCuSec = 0;
+    let tailCuSec = 0;
     const end = backAtMin ? backAtMin.t : (after.at(-1)?.t ?? spikeS);
     for (let i = 0; i < probes.length - 1; i++) {
       const a = probes[i];
       if (a.t < 0 || a.t >= end) continue;
       const dt = Math.min(probes[i + 1].t, end) - a.t;
       cuSec += a.cu * dt;
+      if (a.t >= spikeS) tailCuSec += a.cu * dt;
       extraCuSec += (a.cu - startCu) * dt;
     }
     Object.assign(r, {
@@ -58,6 +77,7 @@ for (const f of readdirSync("results").filter((f) => /^spike-.*\.jsonl$/.test(f)
       backAtMinAfterStopS: backAtMin ? round(backAtMin.t - spikeS) : null,
       cuHours: round(cuSec / 3600, 4),
       extraCuHours: round(extraCuSec / 3600, 4),
+      tailCuHours: round(tailCuSec / 3600, 4),
       steps: during.filter((p, i, a) => i === 0 || p.cu !== a[i - 1].cu).map((p) => [round(p.t), p.cu]),
     });
   }
@@ -88,12 +108,17 @@ for (const [k, rs] of Object.entries(groups)) {
   g.spikeQueries = range(rs.map((r) => r.spike.n));
   g.windows = rs[0].windows.map((w, i) => ({ from: w.from, to: w.to, p50: range(rs.map((r) => r.windows[i].p50)), p99: range(rs.map((r) => r.windows[i].p99)) }));
   if (rs[0].compute === "auto") {
-    for (const key of ["firstUpS", "toPeakS", "peakCu", "firstDownAfterStopS", "backAtMinAfterStopS", "cuHours", "extraCuHours"]) g[key] = range(rs.map((r) => r[key]));
+    for (const key of ["firstUpS", "toPeakS", "peakCu", "firstDownAfterStopS", "backAtMinAfterStopS"]) g[key] = range(rs.map((r) => r[key]));
+    // Only runs that got back to the minimum within the tail have a complete cost.
+    const full = rs.filter((r) => r.backAtMinAfterStopS != null);
+    for (const key of ["cuHours", "extraCuHours", "tailCuHours"]) g[key] = range(full.map((r) => r[key]), 4);
     g.rampP99 = range(rs.map((r) => r.split?.ramp.p99));
     g.steadyP99 = range(rs.map((r) => r.split?.steady.p99));
     g.steps = rs.map((r) => r.steps);
     const cuh = g.cuHours.median;
     g.costUsd = { launch: round(cuh * PRICE.launch, 4), scale: round(cuh * PRICE.scale, 4) };
+    const ex = g.extraCuHours.median;
+    g.extraCostUsd = { launch: round(ex * PRICE.launch, 4), scale: round(ex * PRICE.scale, 4) };
   }
   if (rs[0].hitRatio) {
     g.hitRatio = Object.fromEntries(Object.keys(rs[0].hitRatio).map((k2) => [k2, range(rs.map((r) => r.hitRatio[k2]))]));
@@ -106,7 +131,7 @@ for (const [k, rs] of Object.entries(groups)) {
     for (const l of r.latency) (secs[l.t] ??= { cu: [], hit: [], p50: [], p99: [] }).p50.push(l.p50), secs[l.t].p99.push(l.p99);
   }
   g.perSecond = Object.entries(secs)
-    .map(([t, v]) => ({ t: +t, cu: med(v.cu), hit: med(v.hit), p50: med(v.p50), p99: med(v.p99) }))
+    .map(([t, v]) => ({ t: +t, cu: round(pct(v.cu, 50), 2), hit: med(v.hit), p50: med(v.p50), p99: med(v.p99) }))
     .sort((a, b) => a.t - b.t);
   out[k] = g;
 }
