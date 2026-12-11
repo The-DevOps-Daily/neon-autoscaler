@@ -1,0 +1,18 @@
+{
+  "name": "neon-autoscaler",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "create": "node scripts/01-create.mjs",
+    "load": "node scripts/02-load-data.mjs",
+    "spike": "node scripts/03-spike.mjs",
+    "report": "node scripts/05-report.mjs",
+    "cleanup": "node scripts/99-cleanup.mjs"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}
