@@ -92,11 +92,6 @@ client round trip.
 - The first fixed 4 CU compute ran the hot spike at p50 88 ms, before and after
   a restart. Two new fixed 4 CU computes ran it at 65 and 66 ms, and the
   autoscaling compute switched to fixed 4 CU at 62 ms: the gap was that one VM.
-- On the warm wide workload the autoscaling compute at 4 CU stayed slower
-  (227 to 296 ms p50) than every fixed 4 CU compute (155 to 163 ms), including
-  itself switched to fixed. A 0.5 CU minimum, which gives the same
-  `shared_buffers` (456 MB) and `max_connections` (1,802) as fixed 4 CU, gave
-  217 to 259 ms.
 - A restart does not empty the cache: Neon restores it. A fixed 4 CU compute
   that had read the table came back with all of it cached. The cold-cache runs
   therefore use new branches (`06-fresh-branch.mjs`).
